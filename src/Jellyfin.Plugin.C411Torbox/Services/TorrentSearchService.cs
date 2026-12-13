@@ -11,11 +11,17 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.C411Torbox.Services;
 
+/// <summary>Recherche de torrents pour un média (permet de la simuler dans les tests).</summary>
+public interface ITorrentSearch
+{
+    Task<TorrentSearchResponse> SearchAsync(TorrentSearchRequest request, CancellationToken ct);
+}
+
 /// <summary>
 /// Recherche de torrents pour un média : C411 (Torznab direct ou via Prowlarr) → infohash → cache Torbox → tri.
 /// Tri : en cache Torbox d'abord, puis seeders décroissants.
 /// </summary>
-public class TorrentSearchService
+public class TorrentSearchService : ITorrentSearch
 {
     private const int MaxParallelDownloads = 4;
 

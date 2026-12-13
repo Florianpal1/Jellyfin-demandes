@@ -86,10 +86,12 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ITitleAliasProvider>(sp => sp.GetRequiredService<MetadataSearchService>());
         serviceCollection.AddSingleton<IMediaSearch>(sp => sp.GetRequiredService<MetadataSearchService>());
         serviceCollection.AddSingleton<TorrentSearchService>();
+        serviceCollection.AddSingleton<ITorrentSearch>(sp => sp.GetRequiredService<TorrentSearchService>());
         serviceCollection.AddSingleton<CachedCatalogService>();
         serviceCollection.AddSingleton<INotificationService, NotificationService>();
         serviceCollection.AddSingleton<TorboxSubmitter>();
         serviceCollection.AddSingleton<RequestService>();
+        serviceCollection.AddSingleton<PreRequestService>();
         serviceCollection.AddHostedService<LibraryWatcher>();
 
         // Import automatique (téléchargement Torbox → NAS et rangement façon Radarr / Sonarr).
@@ -99,6 +101,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ImportService>();
         serviceCollection.AddHostedService<ImportWorker>();
 
-        // TorboxStatusTask et MaintenanceTask (IScheduledTask) sont découvertes automatiquement par Jellyfin.
+        // TorboxStatusTask, MaintenanceTask et PreRequestTask (IScheduledTask) sont découvertes automatiquement par Jellyfin.
     }
 }

@@ -176,6 +176,27 @@ public partial class WebUiTests
     }
 
     [Fact]
+    public void PreRequestHelpers_StatusAndBody()
+    {
+        var engine = LoadApp();
+        Assert.Equal("En attente · première vérification à 6 h", Call(engine, "preRequestStatus", Request(engine, "{ status: 'Waiting', lastCheckedAt: null }")).AsString());
+        Assert.Equal("En attente · aucun torrent", Call(engine, "preRequestStatus", Request(engine, "{ status: 'Waiting', lastCheckedAt: '2026-12-13T05:00:00Z' }")).AsString());
+        Assert.Equal("Torrent disponible · 1 torrent trouvé", Call(engine, "preRequestStatus", Request(engine, "{ status: 'Found', foundCount: 1 }")).AsString());
+        Assert.Equal("Torrent disponible · 4 torrents trouvés", Call(engine, "preRequestStatus", Request(engine, "{ status: 'Found', foundCount: 4 }")).AsString());
+        foreach (var status in Enum.GetNames<PreRequestStatus>())
+        {
+            Assert.False(string.IsNullOrEmpty(Call(engine, "preRequestStatus", Request(engine, $"{{ status: '{status}', foundCount: 2 }}")).AsString()));
+        }
+
+        Assert.True(Call(engine, "preRequestBody", JsValue.Null).IsNull());
+        var movie = Call(engine, "preRequestBody", Request(engine, "{ MediaId: 'abc' }")).AsObject();
+        Assert.Equal("abc", movie.Get("MediaId").AsString());
+        Assert.True(movie.Get("Season").IsUndefined());
+        var episode = Call(engine, "preRequestBody", Request(engine, "{ MediaId: 'abc', Season: 0, Episode: 3 }")).AsObject();
+        Assert.Equal((0d, 3d), (episode.Get("Season").AsNumber(), episode.Get("Episode").AsNumber()));
+    }
+
+    [Fact]
     public void LibraryTypes_MatchServerEnum()
     {
         var html = Resource("Web.app.html");
