@@ -3,7 +3,7 @@
     'use strict';
 
     const CLIENT = 'C411 Torbox';
-    const VERSION = '0.11.0';
+    const VERSION = '0.12.0';
     const OWN_AUTH_KEY = 'c411torbox_auth';
     const DEVICE_KEY = 'c411torbox_device';
 
@@ -170,11 +170,31 @@
         return i.seasons && i.seasons.length ? { season: i.seasons[i.seasons.length - 1], episode: null } : null;
     }
 
+    /** Libellé du statut d'une pré-demande. */
+    function preRequestStatus(p) {
+        if (p.status === 'Found') {
+            const count = p.foundCount === 1 ? '1 torrent trouvé' : `${p.foundCount} torrents trouvés`;
+            return 'Torrent disponible · ' + count;
+        }
+        if (p.status === 'InLibrary') return 'Arrivé dans Jellyfin';
+        return p.lastCheckedAt ? 'En attente · aucun torrent' : 'En attente · première vérification à 6 h';
+    }
+
+    /** Corps de la pré-demande pour la recherche affichée (même fiche, saison et épisode), ou null. */
+    function preRequestBody(search) {
+        if (!search || !search.MediaId) return null;
+        const body = { MediaId: search.MediaId };
+        if (search.Season != null) body.Season = search.Season;
+        if (search.Episode != null) body.Episode = search.Episode;
+        return body;
+    }
+
     // Tests (moteur JavaScript sans navigateur) : seules les fonctions pures sont exposées.
     if (typeof document === 'undefined') {
         globalThis.C411Ui = {
             STATUS_LABELS, formatSize, describe, seedClass, safeImage, canUserCancel, canAdminCancel, canChangeTorrent, canMarkAvailable,
-            episodeLabel, retryText, staleDays, libraryLabel, itemImage, isKnownItem, canReplace, rangeText, catalogSummary, catalogTarget
+            episodeLabel, retryText, staleDays, libraryLabel, itemImage, isKnownItem, canReplace, rangeText, catalogSummary, catalogTarget,
+            preRequestStatus, preRequestBody
         };
         return;
     }
@@ -306,7 +326,7 @@
         document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
         document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-' + tab; });
         if (window.location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
-        if (tab === 'mine') loadMine();
+        if (tab === 'mine') { loadMine(); loadPreRequests(); }
         if (tab === 'notifications') loadNotifications(true);
         if (tab === 'admin') loadAdmin();
         if (tab === 'library') loadLibrary();
@@ -511,6 +531,9 @@
             if (res.warning) info.append(el('div', { class: 'notice warn' }, res.warning));
             if (!res.results.length) {
                 info.append(el('p', { class: 'muted' }, 'Aucun torrent trouvé.'));
+                info.append(el('div', { class: 'notice' },
+                    'Pas encore sorti ? Faites une pré-demande : la recherche sera refaite chaque jour à 6 h et vous serez prévenu dès qu\'un torrent apparaîtra. ',
+                    el('button', { class: 'primary', type: 'button', onclick: (e) => createPreRequest(body, e.target) }, '🔔 Me prévenir')));
                 return;
             }
             tbody.replaceChildren(...res.results.map((t) => torrentRow(t, 'Demander', createRequest)));
@@ -626,6 +649,75 @@
             btn.disabled = false;
             toast(e.message, true);
         }
+    }
+
+    // ---------- pré-demandes ----------
+
+    async function createPreRequest(search, btn) {
+        const body = preRequestBody(search);
+        if (!body) return;
+        btn.disabled = true;
+        try {
+            await api('POST', 'C411Torbox/PreRequests', body);
+            btn.textContent = '🔔 Pré-demande enregistrée';
+            toast('Pré-demande enregistrée : vous serez prévenu dès qu\'un torrent sera disponible (onglet « Mes demandes »).');
+        } catch (e) {
+            btn.disabled = false;
+            toast(e.message, true);
+        }
+    }
+
+    async function loadPreRequests() {
+        const tbody = $('#preTable tbody');
+        tbody.replaceChildren(el('tr', null, el('td', { colspan: 5, class: 'spinner' }, 'Chargement…')));
+        try {
+            const list = await api('GET', 'C411Torbox/PreRequests/Mine');
+            tbody.replaceChildren();
+            if (!list.length) tbody.append(el('tr', null, el('td', { colspan: 5, class: 'muted' }, 'Aucune pré-demande : proposée quand une recherche ne trouve aucun torrent.')));
+            for (const p of list) {
+                const status = el('div', null, el('span', { class: 'pill pre-' + p.status }, preRequestStatus(p)));
+                if (p.foundTitle && p.status === 'Found') status.append(el('div', { class: 'muted title' }, p.foundTitle));
+                if (p.lastError && p.status === 'Waiting') status.append(el('div', { class: 'muted' }, p.lastError));
+                tbody.append(el('tr', { class: p.status === 'Found' ? 'cached' : null },
+                    el('td', null, describe(p)),
+                    el('td', null, status),
+                    el('td', null, formatDate(p.lastCheckedAt) || '—'),
+                    el('td', null, formatDate(p.createdAt)),
+                    el('td', { class: 'actions' },
+                        p.status === 'Found'
+                            ? [el('button', { class: 'primary', type: 'button', onclick: (e) => openPreRequest(p, e.target) }, 'Voir les torrents'), ' ']
+                            : null,
+                        el('button', { class: 'ghost', type: 'button', onclick: (e) => deletePreRequest(p, e.target) }, 'Supprimer'))));
+            }
+        } catch (e) {
+            tbody.replaceChildren(el('tr', null, el('td', { colspan: 5, class: 'error' }, e.message)));
+        }
+    }
+
+    /** Ouvre la fiche dans l'onglet de recherche et lance la recherche des torrents (saison / épisode de la pré-demande). */
+    async function openPreRequest(p, btn) {
+        btn.disabled = true;
+        try {
+            const target = await api('POST', `C411Torbox/PreRequests/${p.id}/Open`);
+            showTab('search');
+            openMedia(target.media, target.media.kind === 'Series' ? { season: target.season, episode: target.episode } : null);
+        } catch (e) {
+            toast(e.message, true);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function deletePreRequest(p, btn) {
+        if (!window.confirm(`Supprimer la pré-demande « ${describe(p)} » ?`)) return;
+        btn.disabled = true;
+        try {
+            await api('DELETE', `C411Torbox/PreRequests/${p.id}`);
+            toast('Pré-demande supprimée.');
+        } catch (e) {
+            toast(e.message, true);
+        }
+        loadPreRequests();
     }
 
     // ---------- mes demandes ----------
@@ -981,7 +1073,7 @@
         $('#librarySort').addEventListener('change', () => loadLibrary(0));
         $('#libraryPrev').addEventListener('click', () => loadLibrary(Math.max(0, library.start - LIBRARY_PAGE)));
         $('#libraryNext').addEventListener('click', () => loadLibrary(library.start + LIBRARY_PAGE));
-        $('#mineRefresh').addEventListener('click', () => loadMine(true));
+        $('#mineRefresh').addEventListener('click', () => { loadMine(true); loadPreRequests(); });
         $('#cacheKind').addEventListener('change', () => loadCatalog(false));
         $('#cacheRefresh').addEventListener('click', () => loadCatalog(true));
         $('#cacheHideLibrary').addEventListener('change', renderCatalog);

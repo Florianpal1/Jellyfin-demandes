@@ -951,24 +951,27 @@ public class RequestService
     }
 
     internal static Dictionary<string, string> ProviderIdsOf(MediaRequest r)
+        => ProviderIdsOf(r.TmdbId, r.ImdbId, r.TvdbId, r.BookIds);
+
+    internal static Dictionary<string, string> ProviderIdsOf(string? tmdbId, string? imdbId, string? tvdbId, string? bookIds)
     {
         var ids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (!string.IsNullOrEmpty(r.TmdbId))
+        if (!string.IsNullOrEmpty(tmdbId))
         {
-            ids["Tmdb"] = r.TmdbId;
+            ids["Tmdb"] = tmdbId;
         }
 
-        if (!string.IsNullOrEmpty(r.ImdbId))
+        if (!string.IsNullOrEmpty(imdbId))
         {
-            ids["Imdb"] = r.ImdbId;
+            ids["Imdb"] = imdbId;
         }
 
-        if (!string.IsNullOrEmpty(r.TvdbId))
+        if (!string.IsNullOrEmpty(tvdbId))
         {
-            ids["Tvdb"] = r.TvdbId;
+            ids["Tvdb"] = tvdbId;
         }
 
-        foreach (var pair in (r.BookIds ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var pair in (bookIds ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
             var i = pair.IndexOf('=', StringComparison.Ordinal);
             if (i > 0 && i < pair.Length - 1)

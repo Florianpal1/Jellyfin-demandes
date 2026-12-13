@@ -11,7 +11,7 @@ namespace Jellyfin.Plugin.C411Torbox.Data;
 /// <summary>Stockage SQLite des demandes et des notifications.</summary>
 public class RequestRepository
 {
-    private const int SchemaVersion = 5;
+    private const int SchemaVersion = 6;
 
     private static readonly RequestStatus[] ActiveStatuses =
     [
@@ -200,6 +200,150 @@ public class RequestRepository
         }
     }
 
+    public PreRequest InsertPreRequest(PreRequest p)
+    {
+        lock (_writeLock)
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO PreRequests (UserId, UserName, CreatedAt, MediaKind, Scope, MediaTitle, Year, TmdbId, ImdbId, TvdbId, BookIds, PosterUrl,
+                    Season, Episode, Status, LastCheckedAt, FoundAt, FoundCount, FoundTitle, LastError)
+                VALUES ($UserId, $UserName, $CreatedAt, $MediaKind, $Scope, $MediaTitle, $Year, $TmdbId, $ImdbId, $TvdbId, $BookIds, $PosterUrl,
+                    $Season, $Episode, $Status, $LastCheckedAt, $FoundAt, $FoundCount, $FoundTitle, $LastError);
+                SELECT last_insert_rowid();
+                """;
+            p.CreatedAt = p.CreatedAt == default ? DateTime.UtcNow : p.CreatedAt;
+            BindPreRequest(cmd, p);
+            p.Id = (long)cmd.ExecuteScalar()!;
+            return p;
+        }
+    }
+
+    /// <summary>Enregistre le résultat d'une vérification (statut et trouvailles ; le média ne change jamais).</summary>
+    public void UpdatePreRequest(PreRequest p)
+    {
+        lock (_writeLock)
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE PreRequests SET Status=$Status, LastCheckedAt=$LastCheckedAt, FoundAt=$FoundAt, FoundCount=$FoundCount,
+                    FoundTitle=$FoundTitle, LastError=$LastError
+                WHERE Id=$Id;
+                """;
+            BindPreRequest(cmd, p);
+            cmd.Parameters.AddWithValue("$Id", p.Id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public PreRequest? GetPreRequest(long id)
+        => QueryPreRequests("WHERE Id = $p0", id).FirstOrDefault();
+
+    public IReadOnlyList<PreRequest> GetPreRequestsByUser(Guid userId)
+        => QueryPreRequests("WHERE UserId = $p0 ORDER BY CreatedAt DESC, Id DESC", userId.ToString("N"));
+
+    public IReadOnlyList<PreRequest> GetPreRequests(PreRequestStatus? status)
+        => status is null
+            ? QueryPreRequests("ORDER BY CreatedAt, Id")
+            : QueryPreRequests("WHERE Status = $p0 ORDER BY CreatedAt, Id", status.Value.ToString());
+
+    public bool DeletePreRequest(long id)
+    {
+        lock (_writeLock)
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM PreRequests WHERE Id = $id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    /// <summary>Supprime les pré-demandes abouties (torrent trouvé, média arrivé) avant la date donnée. Celles en attente sont gardées.</summary>
+    public int PurgePreRequests(DateTime before)
+    {
+        lock (_writeLock)
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM PreRequests WHERE Status <> 'Waiting' AND FoundAt < $b;";
+            cmd.Parameters.AddWithValue("$b", ToDb(before));
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
+    private static void BindPreRequest(SqliteCommand cmd, PreRequest p)
+    {
+        void Add(string name, object? value) => cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        Add("$UserId", p.UserId.ToString("N"));
+        Add("$UserName", p.UserName);
+        Add("$CreatedAt", ToDb(p.CreatedAt));
+        Add("$MediaKind", p.MediaKind.ToString());
+        Add("$Scope", p.Scope.ToString());
+        Add("$MediaTitle", p.MediaTitle);
+        Add("$Year", p.Year);
+        Add("$TmdbId", p.TmdbId);
+        Add("$ImdbId", p.ImdbId);
+        Add("$TvdbId", p.TvdbId);
+        Add("$BookIds", p.BookIds);
+        Add("$PosterUrl", p.PosterUrl);
+        Add("$Season", p.Season);
+        Add("$Episode", p.Episode);
+        Add("$Status", p.Status.ToString());
+        Add("$LastCheckedAt", p.LastCheckedAt is null ? null : ToDb(p.LastCheckedAt.Value));
+        Add("$FoundAt", p.FoundAt is null ? null : ToDb(p.FoundAt.Value));
+        Add("$FoundCount", p.FoundCount);
+        Add("$FoundTitle", p.FoundTitle);
+        Add("$LastError", p.LastError);
+    }
+
+    private IReadOnlyList<PreRequest> QueryPreRequests(string whereAndOrder, params object[] args)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM PreRequests " + whereAndOrder;
+        for (int i = 0; i < args.Length; i++)
+        {
+            cmd.Parameters.AddWithValue("$p" + i.ToString(CultureInfo.InvariantCulture), args[i]);
+        }
+
+        using var reader = cmd.ExecuteReader();
+        var list = new List<PreRequest>();
+        while (reader.Read())
+        {
+            string? S(string col) => reader[col] is string v ? v : null;
+            long? L(string col) => reader[col] is long v ? v : null;
+            list.Add(new PreRequest
+            {
+                Id = (long)reader["Id"],
+                UserId = Guid.Parse((string)reader["UserId"]),
+                UserName = S("UserName") ?? string.Empty,
+                CreatedAt = FromDb((string)reader["CreatedAt"]),
+                MediaKind = Enum.Parse<MediaKind>((string)reader["MediaKind"]),
+                Scope = Enum.Parse<RequestScope>((string)reader["Scope"]),
+                MediaTitle = S("MediaTitle") ?? string.Empty,
+                Year = (int?)L("Year"),
+                TmdbId = S("TmdbId"),
+                ImdbId = S("ImdbId"),
+                TvdbId = S("TvdbId"),
+                BookIds = S("BookIds"),
+                PosterUrl = S("PosterUrl"),
+                Season = (int?)L("Season"),
+                Episode = (int?)L("Episode"),
+                Status = Enum.Parse<PreRequestStatus>((string)reader["Status"]),
+                LastCheckedAt = S("LastCheckedAt") is { } lc ? FromDb(lc) : null,
+                FoundAt = S("FoundAt") is { } fa ? FromDb(fa) : null,
+                FoundCount = (int)(L("FoundCount") ?? 0),
+                FoundTitle = S("FoundTitle"),
+                LastError = S("LastError"),
+            });
+        }
+
+        return list;
+    }
+
     private static void BindRequest(SqliteCommand cmd, MediaRequest r)
     {
         void Add(string name, object? value) => cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
@@ -383,14 +527,49 @@ public class RequestRepository
             }
 
             // v5 : remplacement d'un média de la bibliothèque (page « Médias » des administrateurs).
-            using var v5 = conn.CreateCommand();
-            v5.Transaction = tx;
-            v5.CommandText = """
-                ALTER TABLE Requests ADD COLUMN ReplaceItemId TEXT NULL;
-                ALTER TABLE Requests ADD COLUMN ReplacedFiles TEXT NULL;
-                PRAGMA user_version = 5;
+            if (version < 5)
+            {
+                using var v5 = conn.CreateCommand();
+                v5.Transaction = tx;
+                v5.CommandText = """
+                    ALTER TABLE Requests ADD COLUMN ReplaceItemId TEXT NULL;
+                    ALTER TABLE Requests ADD COLUMN ReplacedFiles TEXT NULL;
+                    """;
+                v5.ExecuteNonQuery();
+            }
+
+            // v6 : pré-demandes (média sans torrent, recherche refaite chaque jour).
+            using var v6 = conn.CreateCommand();
+            v6.Transaction = tx;
+            v6.CommandText = """
+                CREATE TABLE IF NOT EXISTS PreRequests (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    UserId TEXT NOT NULL,
+                    UserName TEXT NOT NULL,
+                    CreatedAt TEXT NOT NULL,
+                    MediaKind TEXT NOT NULL,
+                    Scope TEXT NOT NULL,
+                    MediaTitle TEXT NOT NULL,
+                    Year INTEGER NULL,
+                    TmdbId TEXT NULL,
+                    ImdbId TEXT NULL,
+                    TvdbId TEXT NULL,
+                    BookIds TEXT NULL,
+                    PosterUrl TEXT NULL,
+                    Season INTEGER NULL,
+                    Episode INTEGER NULL,
+                    Status TEXT NOT NULL,
+                    LastCheckedAt TEXT NULL,
+                    FoundAt TEXT NULL,
+                    FoundCount INTEGER NOT NULL DEFAULT 0,
+                    FoundTitle TEXT NULL,
+                    LastError TEXT NULL
+                );
+                CREATE INDEX IF NOT EXISTS IX_PreRequests_UserId ON PreRequests (UserId);
+                CREATE INDEX IF NOT EXISTS IX_PreRequests_Status ON PreRequests (Status);
+                PRAGMA user_version = 6;
                 """;
-            v5.ExecuteNonQuery();
+            v6.ExecuteNonQuery();
             tx.Commit();
         }
     }

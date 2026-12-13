@@ -29,6 +29,7 @@ public class UserController : C411TorboxControllerBase
     private readonly IEpisodeTitleProvider _episodes;
     private readonly ILibraryLookup _library;
     private readonly CachedCatalogService _catalog;
+    private readonly PreRequestService _preRequests;
     private readonly ILogger<UserController> _logger;
 
     public UserController(
@@ -40,6 +41,7 @@ public class UserController : C411TorboxControllerBase
         IEpisodeTitleProvider episodes,
         ILibraryLookup library,
         CachedCatalogService catalog,
+        PreRequestService preRequests,
         ILogger<UserController> logger)
     {
         _metadata = metadata;
@@ -50,6 +52,7 @@ public class UserController : C411TorboxControllerBase
         _episodes = episodes;
         _library = library;
         _catalog = catalog;
+        _preRequests = preRequests;
         _logger = logger;
     }
 
@@ -290,6 +293,65 @@ public class UserController : C411TorboxControllerBase
     {
         await _requests.RefreshNowAsync(ct).ConfigureAwait(false);
         return JsonOk(_repository.GetByUser(CurrentUserId));
+    }
+
+    /// <summary>
+    /// Pré-demande : être prévenu quand un torrent apparaîtra pour ce média (recherche refaite chaque jour à 6 h).
+    /// La fiche est relue côté serveur ; seules la saison et l'épisode viennent du navigateur.
+    /// </summary>
+    [HttpPost("PreRequests")]
+    public ActionResult CreatePreRequest([FromBody] CreatePreRequestBody body)
+    {
+        if (!IsRealUser)
+        {
+            return ErrorResult(StatusCodes.Status403Forbidden, "Une pré-demande doit être faite par un utilisateur connecté.");
+        }
+
+        var media = _metadata.Get(body.MediaId ?? string.Empty);
+        if (media is null)
+        {
+            return ErrorResult(StatusCodes.Status410Gone, "Cette fiche a expiré : relancez la recherche du titre.");
+        }
+
+        try
+        {
+            return JsonOk(_preRequests.Create(CurrentUserId, CurrentUserName, media, body.Season, body.Episode));
+        }
+        catch (RequestException ex)
+        {
+            return ErrorResult(ex.StatusCode, ex.Message);
+        }
+    }
+
+    [HttpGet("PreRequests/Mine")]
+    public ActionResult MyPreRequests() => JsonOk(_preRequests.GetByUser(CurrentUserId));
+
+    [HttpDelete("PreRequests/{id}")]
+    public ActionResult DeletePreRequest([FromRoute] long id)
+    {
+        try
+        {
+            _preRequests.Delete(id, CurrentUserId, IsAdmin);
+            return NoContent();
+        }
+        catch (RequestException ex)
+        {
+            return ErrorResult(ex.StatusCode, ex.Message);
+        }
+    }
+
+    /// <summary>Fiche d'une pré-demande remise dans le cache serveur, pour chercher ses torrents et faire la demande.</summary>
+    [HttpPost("PreRequests/{id}/Open")]
+    public ActionResult OpenPreRequest([FromRoute] long id)
+    {
+        try
+        {
+            return JsonOk(_preRequests.Open(id, CurrentUserId, IsAdmin));
+        }
+        catch (RequestException ex)
+        {
+            return ErrorResult(ex.StatusCode, ex.Message);
+        }
     }
 
     [HttpGet("Notifications")]
