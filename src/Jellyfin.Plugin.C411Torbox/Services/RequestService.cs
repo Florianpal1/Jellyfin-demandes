@@ -808,6 +808,24 @@ public class RequestService
         }
 
         var torrents = await _torbox.GetMyListAsync(ct).ConfigureAwait(false);
+
+        // Un torrent en file d'attente Torbox n'apparaît pas dans « mylist » : la file n'est lue que si une demande y manque.
+        HashSet<string>? queuedHashes = null;
+        var queueUnreadable = false;
+        if (active.Any(r => FindTorrent(torrents, r) is null && r.InfoHash is not null))
+        {
+            try
+            {
+                var queued = await _torbox.GetQueuedAsync(ct).ConfigureAwait(false);
+                queuedHashes = new HashSet<string>(queued.Select(q => q.Hash).OfType<string>(), StringComparer.OrdinalIgnoreCase);
+            }
+            catch (TorboxException ex)
+            {
+                queueUnreadable = true;
+                _logger.LogWarning(ex, "File d'attente Torbox illisible");
+            }
+        }
+
         var notices = new List<Notice>();
         await _lock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -821,8 +839,7 @@ public class RequestService
                     continue;
                 }
 
-                var t = torrents.FirstOrDefault(t => current.TorboxTorrentId.HasValue && t.Id == current.TorboxTorrentId.Value)
-                    ?? torrents.FirstOrDefault(t => current.InfoHash is not null && string.Equals(t.Hash, current.InfoHash, StringComparison.OrdinalIgnoreCase));
+                var t = FindTorrent(torrents, current);
                 if (t is null)
                 {
                     if (!current.TorboxTorrentId.HasValue && current.InfoHash is null)
@@ -830,8 +847,20 @@ public class RequestService
                         continue;
                     }
 
+                    // En file d'attente : le torrent recevra un identifiant (retrouvé par son hash) en démarrant.
+                    if (current.InfoHash is not null && queuedHashes?.Contains(current.InfoHash) == true)
+                    {
+                        current.MissingOnTorboxSince = null;
+                        current.TorboxTorrentId = null;
+                        current.Status = RequestStatus.SentToTorbox;
+                        current.LastError = TorboxStates.QueuedMessage;
+                        _repository.Update(current);
+                        continue;
+                    }
+
                     current.MissingOnTorboxSince ??= now;
-                    if (now - current.MissingOnTorboxSince.Value >= MissingOnTorboxGracePeriod)
+                    // File illisible : la demande n'est pas passée en échec à ce passage (le torrent y attend peut-être).
+                    if (!queueUnreadable && now - current.MissingOnTorboxSince.Value >= MissingOnTorboxGracePeriod)
                     {
                         MarkTorboxFailed(current, "Le torrent n'est plus sur le compte Torbox (supprimé ou expiré) : renvoyez la demande.", notices);
                     }
@@ -998,6 +1027,11 @@ public class RequestService
             ? (bytes / (1024d * 1024 * 1024)).ToString("0.##", CultureInfo.GetCultureInfo("fr-FR")) + " Go"
             : (bytes / (1024d * 1024)).ToString("0", CultureInfo.GetCultureInfo("fr-FR")) + " Mo";
 
+    /// <summary>Torrent actif de la demande dans « mylist » : par identifiant Torbox, sinon par infohash.</summary>
+    private static TorboxTorrent? FindTorrent(IReadOnlyList<TorboxTorrent> torrents, MediaRequest r)
+        => torrents.FirstOrDefault(t => r.TorboxTorrentId.HasValue && t.Id == r.TorboxTorrentId.Value)
+            ?? torrents.FirstOrDefault(t => r.InfoHash is not null && string.Equals(t.Hash, r.InfoHash, StringComparison.OrdinalIgnoreCase));
+
     private static bool SameHash(MediaRequest a, MediaRequest b)
         => a.Id != b.Id && a.InfoHash is not null && string.Equals(a.InfoHash, b.InfoHash, StringComparison.OrdinalIgnoreCase);
 
@@ -1100,7 +1134,7 @@ public class RequestService
                     r.TorboxTorrentId = torrent.Id > 0 ? torrent.Id : null;
                     r.TorboxProgress = Math.Clamp(torrent.Progress, 0, 1);
                     r.InfoHash ??= submission.Hash;
-                    r.LastError = null;
+                    r.LastError = torrent.DownloadState == TorboxStates.Queued ? TorboxStates.QueuedMessage : null;
                     r.MissingOnTorboxSince = null;
                     if (r.Id != current.Id && r.ReviewedBy is null)
                     {
