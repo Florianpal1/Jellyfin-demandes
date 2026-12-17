@@ -10,7 +10,11 @@ using System.Threading.Tasks;
 
 namespace Jellyfin.Plugin.C411Torbox.Services;
 
-public sealed record TorboxCreateResult(long? TorrentId, string? Hash);
+/// <summary>Résultat d'un ajout : <paramref name="Queued"/> si Torbox l'a mis en file d'attente (pas encore d'identifiant de torrent).</summary>
+public sealed record TorboxCreateResult(long? TorrentId, string? Hash, bool Queued = false);
+
+/// <summary>Torrent en file d'attente sur Torbox (<paramref name="Id"/> est l'identifiant de file, pas celui du futur torrent).</summary>
+public sealed record TorboxQueuedTorrent(long Id, string? Hash, string? Name);
 
 public sealed record TorboxTorrent(long Id, string? Hash, string? Name, double Progress, string? DownloadState, bool DownloadFinished)
 {
@@ -24,6 +28,12 @@ public sealed record TorboxFile(long Id, string Name, long Size);
 /// <summary>Lecture du champ « download_state » de Torbox (valeurs libres : « downloading », « stalled (no seeds) », « error »…).</summary>
 public static class TorboxStates
 {
+    /// <summary>État attribué par le plugin à un torrent en file d'attente sur Torbox (pas encore démarré).</summary>
+    public const string Queued = "queued";
+
+    /// <summary>Message affiché sous le statut d'une demande dont le torrent attend dans la file Torbox.</summary>
+    public const string QueuedMessage = "En file d'attente sur Torbox (limite de téléchargements simultanés atteinte) : il démarrera dès qu'un emplacement se libère.";
+
     /// <summary>Torrent en erreur sur Torbox : il ne se terminera pas tout seul.</summary>
     public static bool IsError(string? state)
         => state is not null
@@ -163,7 +173,10 @@ public class TorboxClient
         }
 
         long id = data.GetLong("torrent_id");
-        return new TorboxCreateResult(id > 0 ? id : null, TorrentHash.Normalize(data.GetStringOrNull("hash")));
+        return new TorboxCreateResult(
+            id > 0 ? id : null,
+            TorrentHash.Normalize(data.GetStringOrNull("hash")),
+            Queued: id <= 0 && data.GetLong("queued_id") > 0);
     }
 
     public async Task<IReadOnlyList<TorboxTorrent>> GetMyListAsync(CancellationToken ct)
@@ -184,6 +197,39 @@ public class TorboxClient
         foreach (var item in data.EnumerateArray())
         {
             list.Add(ParseTorrent(item));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// Torrents en file d'attente sur Torbox (limite de téléchargements simultanés atteinte). Ils ne figurent pas
+    /// dans <see cref="GetMyListAsync"/> tant qu'ils n'ont pas démarré, et y prennent alors un nouvel identifiant.
+    /// </summary>
+    public async Task<IReadOnlyList<TorboxQueuedTorrent>> GetQueuedAsync(CancellationToken ct)
+    {
+        using var request = CreateRequest(HttpMethod.Get, "torrents/getqueued?bypass_cache=true&type=torrent");
+        using var doc = await SendAsync(request, ct).ConfigureAwait(false);
+        return ParseQueued(doc.RootElement);
+    }
+
+    internal static IReadOnlyList<TorboxQueuedTorrent> ParseQueued(JsonElement root)
+    {
+        var list = new List<TorboxQueuedTorrent>();
+        if (!root.TryGetProperty("data", out var data))
+        {
+            return list;
+        }
+
+        var items = data.ValueKind switch
+        {
+            JsonValueKind.Array => data.EnumerateArray().ToList(),
+            JsonValueKind.Object => [data],
+            _ => [],
+        };
+        foreach (var item in items.Where(i => i.ValueKind == JsonValueKind.Object))
+        {
+            list.Add(new TorboxQueuedTorrent(item.GetLong("id"), TorrentHash.Normalize(item.GetStringOrNull("hash")), item.GetStringOrNull("name")));
         }
 
         return list;

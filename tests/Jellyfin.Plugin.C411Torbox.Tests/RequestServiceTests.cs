@@ -33,6 +33,15 @@ public sealed class RequestServiceTests : IDisposable
     private (ManualResetEventSlim Entered, ManualResetEventSlim Release)? _slowCreate;
     private string _myList = """{ "success": true, "data": [] }""";
 
+    /// <summary>Contenu de /getqueued (file d'attente Torbox).</summary>
+    private string _queued = """{ "success": true, "data": [] }""";
+
+    /// <summary>/getqueued répond en erreur.</summary>
+    private bool _queueFails;
+
+    /// <summary>createtorrent met le torrent en file d'attente (limite de téléchargements simultanés atteinte).</summary>
+    private bool _createQueues;
+
     /// <summary>Contenu de /mylist une fois createtorrent appelé (simule un doublon détecté par Torbox).</summary>
     private string? _myListAfterCreate;
 
@@ -51,6 +60,12 @@ public sealed class RequestServiceTests : IDisposable
                 }
 
                 _myList = _myListAfterCreate ?? _myList;
+                if (_createQueues && !_torboxFails)
+                {
+                    _queued = $$"""{ "success": true, "data": [ { "id": 7, "hash": "{{Hash}}", "name": "Dune" } ] }""";
+                    return FakeHttp.Json($$"""{ "success": true, "detail": "Torrent added to queue.", "data": { "queued_id": 7, "hash": "{{Hash}}" } }""");
+                }
+
                 return _torboxFails
                     ? FakeHttp.Json("""{ "success": false, "detail": "Limite atteinte" }""", HttpStatusCode.Forbidden)
                     : FakeHttp.Json($$"""{ "success": true, "data": { "torrent_id": 99, "hash": "{{Hash}}" } }""");
@@ -59,6 +74,13 @@ public sealed class RequestServiceTests : IDisposable
             if (path.EndsWith("/mylist", StringComparison.Ordinal))
             {
                 return FakeHttp.Json(_myList);
+            }
+
+            if (path.EndsWith("/getqueued", StringComparison.Ordinal))
+            {
+                return _queueFails
+                    ? new HttpResponseMessage(HttpStatusCode.BadGateway)
+                    : FakeHttp.Json(_queued);
             }
 
             if (path.EndsWith("/controltorrent", StringComparison.Ordinal))
@@ -447,6 +469,68 @@ public sealed class RequestServiceTests : IDisposable
         Assert.Equal(RequestStatus.Failed, failed.Status);
         Assert.Contains("n'est plus sur le compte Torbox", failed.LastError, StringComparison.Ordinal);
         Assert.Contains(_notifications.Sent, n => n.UserId is null && n.Message.Contains("n'est plus sur le compte Torbox", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task QueuedOnTorbox_StaysSent_ThenFollowsTheTorrentOnceStarted()
+    {
+        _createQueues = true;
+        var r = await _service.CreateAsync(Alice, "alice", AddResult(1 * Gb, 50), CancellationToken.None);
+        Assert.Equal(RequestStatus.SentToTorbox, r.Status);
+        Assert.Null(r.TorboxTorrentId);
+        Assert.Equal(TorboxStates.QueuedMessage, r.LastError);
+
+        // Absent de « mylist » bien au-delà du délai de grâce : la file d'attente le retient.
+        for (var i = 0; i < 3; i++)
+        {
+            await _service.RefreshTorboxStatusAsync(CancellationToken.None);
+            _time.Now += RequestService.MissingOnTorboxGracePeriod;
+        }
+
+        var queued = _repository.Get(r.Id)!;
+        Assert.Equal(RequestStatus.SentToTorbox, queued.Status);
+        Assert.Null(queued.MissingOnTorboxSince);
+        Assert.Equal(TorboxStates.QueuedMessage, queued.LastError);
+        Assert.DoesNotContain(_notifications.Sent, n => n.Message.Contains("n'est plus sur le compte Torbox", StringComparison.Ordinal));
+
+        // Sorti de la file : nouvel identifiant de torrent, retrouvé par son hash.
+        _queued = """{ "success": true, "data": [] }""";
+        _myList = $$"""{ "success": true, "data": [ { "id": 123, "hash": "{{Hash}}", "progress": 0.2, "download_state": "downloading" } ] }""";
+        await _service.RefreshTorboxStatusAsync(CancellationToken.None);
+
+        var started = _repository.Get(r.Id)!;
+        Assert.Equal(RequestStatus.DownloadingOnTorbox, started.Status);
+        Assert.Equal(123, started.TorboxTorrentId);
+        Assert.Null(started.LastError);
+    }
+
+    [Fact]
+    public async Task QueueUnreadable_DoesNotFailMissingTorrent()
+    {
+        var r = await _service.CreateAsync(Alice, "alice", AddResult(1 * Gb, 50), CancellationToken.None);
+        _myList = """{ "success": true, "data": [] }""";
+        _queueFails = true;
+
+        await _service.RefreshTorboxStatusAsync(CancellationToken.None);
+        _time.Now += RequestService.MissingOnTorboxGracePeriod * 2;
+        await _service.RefreshTorboxStatusAsync(CancellationToken.None);
+        Assert.Equal(RequestStatus.SentToTorbox, _repository.Get(r.Id)!.Status);
+
+        _queueFails = false;
+        await _service.RefreshTorboxStatusAsync(CancellationToken.None);
+        Assert.Equal(RequestStatus.Failed, _repository.Get(r.Id)!.Status);
+    }
+
+    [Fact]
+    public async Task TorrentAlreadyQueuedOnTorbox_IsAdopted_NotSentAgain()
+    {
+        _queued = $$"""{ "success": true, "data": [ { "id": 7, "hash": "{{Hash}}", "name": "Dune" } ] }""";
+
+        var r = await _service.CreateAsync(Alice, "alice", AddResult(1 * Gb, 50), CancellationToken.None);
+
+        Assert.Equal(RequestStatus.SentToTorbox, r.Status);
+        Assert.Equal(0, CreateTorrentCalls);
+        Assert.Equal(TorboxStates.QueuedMessage, r.LastError);
     }
 
     [Fact]

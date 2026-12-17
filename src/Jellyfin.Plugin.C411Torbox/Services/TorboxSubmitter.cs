@@ -64,7 +64,15 @@ public class TorboxSubmitter
         {
             var created = await _torbox.CreateTorrentAsync(source!, request.TorrentTitle, ct).ConfigureAwait(false);
             hash = created.Hash ?? hash;
-            return new TorboxSubmission(new TorboxTorrent(created.TorrentId ?? 0, hash, null, 0, null, false), hash, Adopted: false);
+            if (created.Queued)
+            {
+                _logger.LogInformation("Demande {Id} : torrent mis en file d'attente par Torbox (limite de téléchargements simultanés atteinte)", request.Id);
+            }
+
+            return new TorboxSubmission(
+                new TorboxTorrent(created.TorrentId ?? 0, hash, null, 0, created.Queued ? TorboxStates.Queued : null, false),
+                hash,
+                Adopted: false);
         }
         catch (TorboxException) when (hash is not null)
         {
@@ -97,7 +105,10 @@ public class TorboxSubmitter
         return null;
     }
 
-    /// <summary>Torrent du compte Torbox ayant cet infohash (null si absent, hash inconnu ou liste illisible).</summary>
+    /// <summary>
+    /// Torrent du compte Torbox ayant cet infohash, actif ou en file d'attente (état <see cref="TorboxStates.Queued"/>,
+    /// identifiant 0) ; null si absent, hash inconnu ou liste illisible.
+    /// </summary>
     public async Task<TorboxTorrent?> FindAsync(string? hash, CancellationToken ct)
     {
         hash = TorrentHash.Normalize(hash);
@@ -109,11 +120,27 @@ public class TorboxSubmitter
         try
         {
             var list = await _torbox.GetMyListAsync(ct).ConfigureAwait(false);
-            return list.FirstOrDefault(t => string.Equals(t.Hash, hash, StringComparison.OrdinalIgnoreCase));
+            var found = list.FirstOrDefault(t => string.Equals(t.Hash, hash, StringComparison.OrdinalIgnoreCase));
+            if (found is not null)
+            {
+                return found;
+            }
         }
         catch (TorboxException ex)
         {
             _logger.LogWarning(ex, "Liste des torrents Torbox illisible : vérification des doublons impossible");
+            return null;
+        }
+
+        try
+        {
+            var queued = await _torbox.GetQueuedAsync(ct).ConfigureAwait(false);
+            var q = queued.FirstOrDefault(t => string.Equals(t.Hash, hash, StringComparison.OrdinalIgnoreCase));
+            return q is null ? null : new TorboxTorrent(0, q.Hash, q.Name, 0, TorboxStates.Queued, false);
+        }
+        catch (TorboxException ex)
+        {
+            _logger.LogWarning(ex, "File d'attente Torbox illisible : vérification des doublons incomplète");
             return null;
         }
     }

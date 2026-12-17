@@ -113,6 +113,26 @@ public class ClientParsingTests
     }
 
     [Fact]
+    public void Torbox_ParsesQueuedCreateAndQueue()
+    {
+        using var create = JsonDocument.Parse("""{ "success": true, "detail": "Torrent added to queue.", "data": { "queued_id": 77, "hash": "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A" } }""");
+        var created = TorboxClient.ParseCreateResult(create.RootElement);
+        Assert.Null(created.TorrentId);
+        Assert.True(created.Queued);
+        Assert.Equal("c12fe1c06bba254a9dc9f519b335aa7c1367a88a", created.Hash);
+
+        using var queue = JsonDocument.Parse("""
+            { "success": true, "data": [
+              { "id": 77, "hash": "c12fe1c06bba254a9dc9f519b335aa7c1367a88a", "name": "x", "type": "torrent" },
+              { "id": 78, "magnet": "magnet:?xt=urn:btih:..." } ] }
+            """);
+        var items = TorboxClient.ParseQueued(queue.RootElement);
+        Assert.Equal(2, items.Count);
+        Assert.Equal("c12fe1c06bba254a9dc9f519b335aa7c1367a88a", items[0].Hash);
+        Assert.Null(items[1].Hash);
+    }
+
+    [Fact]
     public async Task Torbox_CreateTorrent_SendsMultipartWithBearer()
     {
         var http = new FakeHttp((_, _) => FakeHttp.Json("""{ "success": true, "data": { "torrent_id": 1 } }"""));
